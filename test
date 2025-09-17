@@ -1,0 +1,226 @@
+# simple_betting.py
+"""
+Super-simple betting pipeline (Python 3.13+).
+Run: python simple_betting.py
+- If matches.csv exists in the same folder it will use it (expected columns below).
+- Otherwise it will generate a tiny synthetic dataset and run a demo.
+Outputs:
+- processed_matches.csv  (features)
+- backtest_results.csv   (summary)
+"""
+
+import os
+from datetime import datetime, timedelta
+import numpy as np
+import pandas as pd
+from sklearn.linear_model import LogisticRegression
+from sklearn.metrics import log_loss, brier_score_loss, accuracy_score
+
+RNG = np.random.RandomState(42)
+
+# ---------- Helper: generate tiny synthetic soccer-like dataset ----------
+def generate_synthetic(num_teams=8, seasons=2):
+    teams = [f"Team{i+1}" for i in range(num_teams)]
+    attack = RNG.normal(1.2, 0.15, size=num_teams)
+    defense = RNG.normal(0.9, 0.12, size=num_teams)
+    rows = []
+    start = datetime(2020, 8, 1)
+    for s in range(seasons):
+        season_start = start + timedelta(days=365*s)
+        for i in range(num_teams):
+            for j in range(num_teams):
+                if i == j:
+                    continue
+                match_date = season_start + timedelta(days=RNG.randint(0, 240) + i + j)
+                lam_h = max(0.1, 1.05 * attack[i] * defense[j])
+                lam_a = max(0.1, attack[j] * defense[i])
+                # sample a single match outcome
+                home_goals = RNG.poisson(lam_h)
+                away_goals = RNG.poisson(lam_a)
+                # estimate market probabilities via small monte-carlo
+                sims = 300
+                hw = dr = aw = 0
+                for _ in range(sims):
+                    h = RNG.poisson(lam_h)
+                    a = RNG.poisson(lam_a)
+                    if h > a: hw += 1
+                    elif h == a: dr += 1
+                    else: aw += 1
+                ph = max(1e-6, hw / sims)
+                pd = max(1e-6, dr / sims)
+                pa = max(1e-6, aw / sims)
+                # simple bookmaker margin
+                margin = 0.05
+                odds_home = 1.0 / (ph * (1 - margin))
+                odds_draw = 1.0 / (pd * (1 - margin))
+                odds_away = 1.0 / (pa * (1 - margin))
+                rows.append({
+                    "date": match_date,
+                    "home": teams[i],
+                    "away": teams[j],
+                    "home_goals": int(home_goals),
+                    "away_goals": int(away_goals),
+                    "odds_home": round(float(odds_home), 3),
+                    "odds_draw": round(float(odds_draw), 3),
+                    "odds_away": round(float(odds_away), 3)
+                })
+    df = pd.DataFrame(rows).sort_values("date").reset_index(drop=True)
+    return df
+
+# ---------- Small Elo rating function ----------
+def compute_elo(df, k=20, initial=1500, home_adv=30):
+    df = df.sort_values("date").reset_index(drop=True)
+    teams = pd.unique(df[["home","away"]].values.ravel())
+    elo = {t: initial for t in teams}
+    e_h = []
+    e_a = []
+    for _, row in df.iterrows():
+        h = row["home"]; a = row["away"]
+        Rh = elo[h]; Ra = elo[a]
+        E_home = 1.0 / (1 + 10 ** (((Ra - (Rh + home_adv)) / 400)))
+        if row["home_goals"] > row["away_goals"]:
+            S = 1.0
+        elif row["home_goals"] < row["away_goals"]:
+            S = 0.0
+        else:
+            S = 0.5
+        e_h.append(Rh); e_a.append(Ra)
+        elo[h] = Rh + k * (S - E_home)
+        elo[a] = Ra + k * ((1 - S) - (1 - E_home))
+    df["elo_home"] = e_h
+    df["elo_away"] = e_a
+    return df
+
+# ---------- Simple features: form and implied probs ----------
+def add_simple_features(df):
+    df = df.copy().sort_values("date").reset_index(drop=True)
+    teams = pd.unique(df[["home","away"]].values.ravel())
+    last = {t: [] for t in teams}
+    form_home = []; form_away = []
+    for _, row in df.iterrows():
+        h,a = row["home"], row["away"]
+        # compute form = sum of last 5 match points (3/1/0)
+        def compute(team):
+            recs = [r for r in last[team][-5:]]
+            pts = sum([r[0] for r in recs]) if recs else 0
+            return pts
+        form_home.append(compute(h))
+        form_away.append(compute(a))
+        # update last results
+        if row["home_goals"] > row["away_goals"]:
+            ph, pa = 3, 0
+        elif row["home_goals"] < row["away_goals"]:
+            ph, pa = 0, 3
+        else:
+            ph, pa = 1, 1
+        last[h].append((ph, row["date"]))
+        last[a].append((pa, row["date"]))
+    df["form_home"] = form_home
+    df["form_away"] = form_away
+    df["elo_diff"] = df["elo_home"] - df["elo_away"]
+    # normalized implied probs from odds (simple)
+    implied = 1.0 / df[["odds_home","odds_draw","odds_away"]]
+    implied_sum = implied.sum(axis=1)
+    df["implied_home"] = implied["odds_home"] / implied_sum
+    df["home_win"] = (df["home_goals"] > df["away_goals"]).astype(int)
+    return df
+
+# ---------- Very simple train/test, model, and betting sim ----------
+def run_pipeline(df):
+    # chronological split (80% train, 20% test)
+    df = df.sort_values("date").reset_index(drop=True)
+    split = int(len(df) * 0.8)
+    train = df.iloc[:split]
+    test = df.iloc[split:].reset_index(drop=True)
+    features = ["elo_diff", "form_home", "form_away", "implied_home"]
+
+    X_train = train[features].fillna(0)
+    y_train = train["home_win"]
+    X_test = test[features].fillna(0)
+    y_test = test["home_win"]
+
+    model = LogisticRegression(max_iter=1000)
+    model.fit(X_train, y_train)
+    probs = model.predict_proba(X_test)[:, 1]
+
+    # metrics
+    ll = log_loss(y_test, probs, eps=1e-15)
+    brier = brier_score_loss(y_test, probs)
+    acc = accuracy_score(y_test, (probs > 0.5).astype(int))
+
+    # Simple fractional-Kelly betting sim
+    bankroll = 1000.0
+    total_bet = 0.0
+    total_return = 0.0
+    bets = 0
+    for row, p in zip(test.to_dict(orient="records"), probs):
+        odds = float(row["odds_home"])
+        implied = float(row["implied_home"])
+        b = odds - 1.0
+        # Kelly:
+        f_star = 0.0
+        if b > 0:
+            f_star = (b * p - (1 - p)) / b
+        f_star = max(f_star, 0.0)
+        # scale down Kelly and cap stake to 2% of bankroll
+        stake_frac = min(0.02, f_star * 0.25)
+        if stake_frac <= 0:
+            continue
+        bets += 1
+        bet_amount = bankroll * stake_frac
+        total_bet += bet_amount
+        if row["home_goals"] > row["away_goals"]:
+            profit = bet_amount * (odds - 1.0)
+            bankroll += profit
+            total_return += profit
+        else:
+            bankroll -= bet_amount
+            total_return -= bet_amount
+
+    roi = (total_return / total_bet) if total_bet > 0 else 0.0
+
+    # Save outputs
+    df_out = df.copy()
+    df_out["pred_prob_home"] = np.nan
+    df_out.loc[df_out.index[split:], "pred_prob_home"] = probs
+    df_out.to_csv("processed_matches.csv", index=False)
+
+    results = {
+        "n_total": len(df),
+        "n_train": len(train),
+        "n_test": len(test),
+        "log_loss": float(ll),
+        "brier": float(brier),
+        "accuracy": float(acc),
+        "bets_placed": int(bets),
+        "total_bet_amount": float(total_bet),
+        "total_return": float(total_return),
+        "roi": float(roi),
+        "final_bankroll": float(bankroll)
+    }
+    pd.DataFrame([results]).to_csv("backtest_results.csv", index=False)
+    print("=== MODEL METRICS ===")
+    print(f"log_loss: {ll:.4f}, brier: {brier:.4f}, accuracy: {acc:.4f}")
+    print("=== BACKTEST ===")
+    print(f"bets placed: {bets}, total bet amount: {total_bet:.2f}, total return: {total_return:.2f}")
+    print(f"ROI: {roi:.4f}, final bankroll: {bankroll:.2f}")
+    print("Saved: processed_matches.csv and backtest_results.csv")
+
+# ---------- main ----------
+def main():
+    # If you have a real CSV, name it matches.csv and put it in same folder.
+    if os.path.exists("matches.csv"):
+        print("Loading matches.csv from current folder.")
+        df = pd.read_csv("matches.csv", parse_dates=["date"])
+    else:
+        print("No matches.csv found — generating a small synthetic dataset.")
+        df = generate_synthetic(num_teams=8, seasons=2)
+        df.to_csv("sample_matches.csv", index=False)
+        print("Saved sample_matches.csv")
+
+    df = compute_elo(df, k=18, initial=1500, home_adv=40)
+    df = add_simple_features(df)
+    run_pipeline(df)
+
+if __name__ == "__main__":
+    main()
